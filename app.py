@@ -9,6 +9,7 @@ Packaged with:
 import glob
 import json
 import os
+import platform
 import queue
 import shutil
 import subprocess
@@ -36,6 +37,21 @@ MUTED = "#6c7086"
 ACCENT = "#89b4fa"
 DANGER = "#f38ba8"
 OK = "#a6e3a1"
+
+DENO_HINT = (
+    "YouTube now needs the Deno JavaScript runtime to extract videos.\n\n"
+    "Install it once, then restart Video Downloader:\n\n"
+    "    winget install DenoLand.Deno\n\n"
+    "If winget is unavailable, install Deno from https://deno.land\n"
+    "No other settings need to change."
+)
+
+DENO_ZIP_URLS = {
+    "x86_64": "https://github.com/denoland/deno/releases/latest/download/"
+              "deno-x86_64-pc-windows-msvc.zip",
+    "aarch64": "https://github.com/denoland/deno/releases/latest/download/"
+               "deno-aarch64-pc-windows-msvc.zip",
+}
 
 
 def human_bytes(num):
@@ -122,7 +138,12 @@ def bootstrap_tools() -> dict:
                 break
 
     # deno: yt-dlp needs a JS runtime for YouTube, enabled from PATH.
-    if shutil.which("deno"):
+    managed = managed_tools_dir()
+    managed_exe = os.path.join(managed, "deno.exe")
+    if os.path.isfile(managed_exe):
+        _add_to_path(managed)
+        found["deno"] = managed_exe
+    elif shutil.which("deno"):
         found["deno"] = shutil.which("deno")
     else:
         for exe in _winget_paths(os.path.join("Packages", "DenoLand.Deno*", "deno.exe")) + [
@@ -134,6 +155,99 @@ def bootstrap_tools() -> dict:
                 break
 
     return found
+
+
+def managed_tools_dir() -> str:
+    """Folder this app owns for tools it installs itself (no admin needed)."""
+    base = (
+        os.environ.get("LOCALAPPDATA")
+        or os.environ.get("APPDATA")
+        or os.path.expanduser("~")
+    )
+    return os.path.join(base, "VideoDownloader", "bin")
+
+
+def deno_download_url() -> str | None:
+    """Pick the official Deno build that matches this CPU."""
+    machine = platform.machine().upper()
+    if machine in ("AMD64", "X86_64"):
+        return DENO_ZIP_URLS["x86_64"]
+    if machine in ("ARM64", "AARCH64"):
+        return DENO_ZIP_URLS["aarch64"]
+    return None
+
+
+def install_deno(log) -> tuple[str, str] | None:
+    """Download Deno from GitHub and unpack it into the app's own folder.
+
+    Returns (deno.exe path, version line) on success, or None. Never raises:
+    anything that goes wrong is reported through ``log`` and the caller falls
+    back to the manual-install hint.
+    """
+    import urllib.request
+    import zipfile
+
+    url = deno_download_url()
+    if not url:
+        log("note: could not detect this CPU type - install Deno manually from https://deno.land")
+        return None
+
+    dest = managed_tools_dir()
+    try:
+        os.makedirs(dest, exist_ok=True)
+    except OSError as exc:
+        log(f"note: can't create {dest} ({exc}) - install Deno with: winget install DenoLand.Deno")
+        return None
+
+    archive = os.path.join(dest, "deno-download.zip")
+    log(f"deno: downloading {url.rsplit('/', 1)[-1]} ...")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "VideoDownloader"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(archive, "wb") as fh:
+            size = int(resp.headers.get("Content-Length") or 0)
+            got = 0
+            reported = 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                got += len(chunk)
+                if got - reported >= 8 * 1024 * 1024:
+                    reported = got
+                    if size:
+                        log(f"deno: {human_bytes(got)} / {human_bytes(size)}")
+                    else:
+                        log(f"deno: {human_bytes(got)} downloaded")
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(dest)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        log(f"note: automatic Deno install failed ({exc}) - install it with: winget install DenoLand.Deno")
+        return None
+    finally:
+        try:
+            os.remove(archive)
+        except OSError:
+            pass
+
+    exe = os.path.join(dest, "deno.exe")
+    if not os.path.isfile(exe):
+        log("note: the Deno download did not contain deno.exe - install it with: winget install DenoLand.Deno")
+        return None
+
+    try:
+        out = subprocess.run(
+            [exe, "--version"], capture_output=True, text=True, timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        lines = [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()]
+        version = lines[0] if lines else "deno (unknown version)"
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"note: Deno downloaded but could not run ({exc}) - install it with: winget install DenoLand.Deno")
+        return None
+
+    _add_to_path(dest)
+    return exe, version
 
 
 def build_format_candidates(quality_label: str) -> list[str]:
@@ -173,8 +287,9 @@ def build_format_candidates(quality_label: str) -> list[str]:
 class QueueLogger:
     """Routes yt-dlp's log lines into the GUI queue."""
 
-    def __init__(self, q: queue.Queue):
+    def __init__(self, q: queue.Queue, on_warning=None):
         self.q = q
+        self.on_warning = on_warning
 
     def debug(self, msg: str) -> None:
         if msg.startswith("[debug] "):
@@ -185,6 +300,8 @@ class QueueLogger:
         self.q.put(("log", msg))
 
     def warning(self, msg: str) -> None:
+        if self.on_warning:
+            self.on_warning(msg)
         self.q.put(("log", f"warning: {msg}"))
 
     def error(self, msg: str) -> None:
@@ -215,9 +332,13 @@ class DownloaderApp:
         self.seekfix_var = tk.BooleanVar(value=bool(self.settings.get("seekfix", True)))
         self.status_var = tk.StringVar(value="Paste a link to get started.")
         self.current_proc = None
+        self.js_warning_seen = False
+        self.deno_hint = False
 
         self._build_ui()
         self.root.after(100, self._poll_queue)
+        if "deno" not in self.tools:
+            self._start_deno_install()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -376,7 +497,9 @@ class DownloaderApp:
         if "deno" in self.tools:
             self._log("deno: found - YouTube extraction fully supported.")
         else:
-            self._log("note: deno not found - YouTube may offer fewer formats.")
+            self._log(
+                "note: deno not found - downloading it automatically (one time only)."
+            )
 
         self._log(f"yt-dlp {yt_dlp.version.__version__}")
 
@@ -589,6 +712,26 @@ class DownloaderApp:
             "dir": self.dir_var.get(),
         })
 
+    # --------------------------------------------------- auto-install deno
+    def _start_deno_install(self) -> None:
+        threading.Thread(target=self._deno_install_job, daemon=True).start()
+
+    def _deno_install_job(self) -> None:
+        result = install_deno(lambda msg: self.queue.put(("log", msg)))
+        if result:
+            self.tools["deno"] = result[0]
+            self.queue.put((
+                "log",
+                f"deno: installed ({result[1]}) - YouTube extraction fully supported.",
+            ))
+            self.queue.put(("log", "deno: no restart needed - this session will use it."))
+        else:
+            self.queue.put((
+                "log",
+                "deno: automatic install did not work - downloads from YouTube will "
+                "keep failing until it is installed manually.",
+            ))
+
     def start_download(self) -> None:
         if self.worker and self.worker.is_alive():
             return
@@ -609,6 +752,8 @@ class DownloaderApp:
             return
 
         self.cancel_flag.clear()
+        self.js_warning_seen = False
+        self.deno_hint = False
         self.progress["value"] = 0
         self.status_var.set("Fetching video info...")
         self._set_busy(True)
@@ -624,6 +769,22 @@ class DownloaderApp:
         self.worker.start()
 
     # ------------------------------------------------------------ worker
+    def _on_ytdlp_warning(self, msg: str) -> None:
+        if "No supported JavaScript runtime" in msg:
+            self.js_warning_seen = True
+
+    def _download_failed(self, msg: str) -> None:
+        """Queue an error, flagging the missing-JS-runtime case as actionable."""
+        if "deno" not in self.tools and (
+            self.js_warning_seen or "Requested format is not available" in msg
+        ):
+            self.deno_hint = True
+            self.queue.put((
+                "log",
+                "this link needs Deno to extract YouTube formats - see the dialog.",
+            ))
+        self.queue.put(("error", msg))
+
     def _download(self, url: str, outdir: str) -> None:
         q = self.queue
         candidates = build_format_candidates(self.quality_var.get())
@@ -655,7 +816,7 @@ class DownloaderApp:
                 "windowsfilenames": True,
                 "restrictfilenames": False,
                 "progress_hooks": [hook],
-                "logger": QueueLogger(q),
+                "logger": QueueLogger(q, on_warning=self._on_ytdlp_warning),
                 "quiet": True,
                 "no_warnings": False,
                 "retries": 5,
@@ -688,7 +849,7 @@ class DownloaderApp:
                     raise
 
             if info is None:
-                q.put(("error", "No downloadable format was found for this link."))
+                self._download_failed("No downloadable format was found for this link.")
                 return
 
             title = (info or {}).get("title") or "video"
@@ -714,7 +875,7 @@ class DownloaderApp:
             q.put(("cancelled", "Download cancelled."))
         except yt_dlp.utils.DownloadError as exc:
             msg = str(exc).replace("ERROR: ", "").strip()
-            q.put(("error", msg))
+            self._download_failed(msg)
         except Exception as exc:  # noqa: BLE001 - surface anything unexpected
             q.put(("error", f"{type(exc).__name__}: {exc}"))
 
@@ -753,6 +914,10 @@ class DownloaderApp:
                     self.status_var.set("Failed - see the log below.")
                     self._log(f"failed: {payload}")
                     self._finish(ok=False)
+                    if self.deno_hint:
+                        self.deno_hint = False
+                        self.js_warning_seen = False
+                        messagebox.showwarning("YouTube needs Deno", DENO_HINT)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
