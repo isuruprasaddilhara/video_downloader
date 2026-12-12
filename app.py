@@ -1,0 +1,858 @@
+"""
+Video Downloader - paste a link, pick a folder, download.
+
+Built on yt-dlp, so it also works with many other sites yt-dlp supports.
+Packaged with:
+  py -m PyInstaller --noconfirm --onefile --windowed --name VideoDownloader --collect-all yt_dlp app.py
+"""
+
+import glob
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+import yt_dlp
+
+QUALITIES = {
+    "Best available": None,
+    "1080p": 1080,
+    "720p": 720,
+    "480p": 480,
+    "360p": 360,
+}
+
+BROWSERS = ["None", "chrome", "edge", "firefox", "brave", "opera", "vivaldi"]
+
+BG = "#1e1e2e"
+FG = "#cdd6f4"
+MUTED = "#6c7086"
+ACCENT = "#89b4fa"
+DANGER = "#f38ba8"
+OK = "#a6e3a1"
+
+
+def human_bytes(num):
+    if not num:
+        return "--"
+    num = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if num < 1024 or unit == "GB":
+            return f"{num:.1f} {unit}"
+        num /= 1024
+
+
+def human_speed(num):
+    return "--" if not num else f"{human_bytes(num)}/s"
+
+
+def human_eta(seconds):
+    if seconds is None:
+        return "--:--"
+    seconds = int(seconds)
+    return f"{seconds // 60:d}:{seconds % 60:02d}"
+
+
+def config_path() -> str:
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "VideoDownloader", "settings.json")
+
+
+def load_settings() -> dict:
+    try:
+        with open(config_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    try:
+        path = config_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    except OSError:
+        pass
+
+
+def has_ffmpeg() -> bool:
+    return shutil.which("ffmpeg") is not None
+
+
+def _winget_paths(pattern: str) -> list[str]:
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet")
+    return glob.glob(os.path.join(base, pattern))
+
+
+def _add_to_path(folder: str) -> None:
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if folder and os.path.isdir(folder) and folder not in parts:
+        os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+
+
+def bootstrap_tools() -> dict:
+    """Make ffmpeg/deno reachable even when PATH has not been refreshed."""
+    found = {}
+
+    # ffmpeg: PATH, then winget package folders, then common manual locations.
+    if shutil.which("ffmpeg"):
+        found["ffmpeg"] = os.path.dirname(shutil.which("ffmpeg"))
+    else:
+        candidates = []
+        candidates += _winget_paths(
+            os.path.join("Packages", "Gyan.FFmpeg*", "ffmpeg-*", "bin")
+        )
+        candidates += _winget_paths(os.path.join("Packages", "*", "*ffmpeg*", "bin"))
+        candidates += [
+            r"C:\ffmpeg\bin",
+            os.path.join(os.environ.get("ProgramFiles", ""), "ffmpeg", "bin"),
+        ]
+        for folder in candidates:
+            if os.path.isfile(os.path.join(folder, "ffmpeg.exe")):
+                _add_to_path(folder)
+                found["ffmpeg"] = folder
+                break
+
+    # deno: yt-dlp needs a JS runtime for YouTube, enabled from PATH.
+    if shutil.which("deno"):
+        found["deno"] = shutil.which("deno")
+    else:
+        for exe in _winget_paths(os.path.join("Packages", "DenoLand.Deno*", "deno.exe")) + [
+            os.path.join(os.environ.get("USERPROFILE", ""), ".deno", "bin", "deno.exe"),
+        ]:
+            if os.path.isfile(exe):
+                _add_to_path(os.path.dirname(exe))
+                found["deno"] = exe
+                break
+
+    return found
+
+
+def build_format_candidates(quality_label: str) -> list[str]:
+    """Ordered format selectors; the first that exists on the site wins.
+
+    Prefers MP4 so the result plays everywhere, and falls back to looser
+    selectors when the requested height is not offered (common on YouTube
+    shorts, live streams and older uploads).
+    """
+    height = QUALITIES.get(quality_label)
+    ffmpeg = has_ffmpeg()
+
+    if height is None:
+        if ffmpeg:
+            return [
+                "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+                "bv*+ba/b",
+                "b",
+            ]
+        return ["b[ext=mp4]/b", "b"]
+
+    if ffmpeg:
+        return [
+            f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/b[height<={height}][ext=mp4]/"
+            f"bv*[height<={height}]+ba/b[height<={height}]/b",
+            f"bv*[height<={height}]+ba/b[height<={height}]/b",
+            "bv*+ba/b",
+            "b",
+        ]
+    return [
+        f"b[height<={height}][ext=mp4]/b[height<={height}]/b",
+        "b[ext=mp4]/b",
+        "b",
+    ]
+
+
+class QueueLogger:
+    """Routes yt-dlp's log lines into the GUI queue."""
+
+    def __init__(self, q: queue.Queue):
+        self.q = q
+
+    def debug(self, msg: str) -> None:
+        if msg.startswith("[debug] "):
+            return
+        self.q.put(("log", msg))
+
+    def info(self, msg: str) -> None:
+        self.q.put(("log", msg))
+
+    def warning(self, msg: str) -> None:
+        self.q.put(("log", f"warning: {msg}"))
+
+    def error(self, msg: str) -> None:
+        self.q.put(("log", f"error: {msg}"))
+
+
+class DownloaderApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        root.title("Video Downloader")
+        root.geometry("680x560")
+        root.minsize(600, 520)
+        root.configure(bg=BG)
+
+        self.queue: queue.Queue = queue.Queue()
+        self.cancel_flag = threading.Event()
+        self.worker: threading.Thread | None = None
+        self.settings = load_settings()
+        self.last_dir = self.settings.get("dir") or os.path.join(
+            os.path.expanduser("~"), "Downloads"
+        )
+        self.tools = bootstrap_tools()
+
+        self.url_var = tk.StringVar()
+        self.dir_var = tk.StringVar(value=self.last_dir)
+        self.quality_var = tk.StringVar(value=self.settings.get("quality", "Best available"))
+        self.browser_var = tk.StringVar(value=self.settings.get("browser", "None"))
+        self.seekfix_var = tk.BooleanVar(value=bool(self.settings.get("seekfix", True)))
+        self.status_var = tk.StringVar(value="Paste a link to get started.")
+        self.current_proc = None
+
+        self._build_ui()
+        self.root.after(100, self._poll_queue)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        pad = {"padx": 16}
+
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", pady=(16, 4), **pad)
+        tk.Label(
+            header,
+            text="Video Downloader",
+            font=("Segoe UI", 17, "bold"),
+            bg=BG,
+            fg=FG,
+        ).pack(anchor="w")
+        tk.Label(
+            header,
+            text="Paste a video link, choose where to save it, then hit Download.",
+            font=("Segoe UI", 9),
+            bg=BG,
+            fg=MUTED,
+        ).pack(anchor="w")
+
+        # URL row
+        tk.Label(self.root, text="Video link", font=("Segoe UI", 10, "bold"),
+                 bg=BG, fg=FG).pack(anchor="w", pady=(14, 4), **pad)
+        url_row = tk.Frame(self.root, bg=BG)
+        url_row.pack(fill="x", **pad)
+        self.url_entry = tk.Entry(
+            url_row, textvariable=self.url_var, font=("Segoe UI", 10),
+            bg="#313244", fg=FG, insertbackground=FG, relief="flat",
+        )
+        self.url_entry.pack(side="left", fill="x", expand=True, ipady=6)
+        tk.Button(
+            url_row, text="Paste", command=self.paste_link, font=("Segoe UI", 9),
+            bg="#45475a", fg=FG, activebackground="#585b70", relief="flat",
+            cursor="hand2", width=8,
+        ).pack(side="left", padx=(8, 0), ipady=4)
+
+        # Folder row
+        tk.Label(self.root, text="Save to", font=("Segoe UI", 10, "bold"),
+                 bg=BG, fg=FG).pack(anchor="w", pady=(12, 4), **pad)
+        dir_row = tk.Frame(self.root, bg=BG)
+        dir_row.pack(fill="x", **pad)
+        self.dir_entry = tk.Entry(
+            dir_row, textvariable=self.dir_var, font=("Segoe UI", 10),
+            bg="#313244", fg=FG, insertbackground=FG, relief="flat",
+            state="readonly", readonlybackground="#313244",
+        )
+        self.dir_entry.pack(side="left", fill="x", expand=True, ipady=6)
+        tk.Button(
+            dir_row, text="Browse", command=self.choose_folder, font=("Segoe UI", 9),
+            bg="#45475a", fg=FG, activebackground="#585b70", relief="flat",
+            cursor="hand2", width=8,
+        ).pack(side="left", padx=(8, 0), ipady=4)
+        tk.Button(
+            dir_row, text="Open", command=self.open_folder, font=("Segoe UI", 9),
+            bg="#45475a", fg=FG, activebackground="#585b70", relief="flat",
+            cursor="hand2", width=6,
+        ).pack(side="left", padx=(6, 0), ipady=4)
+
+        # Options row
+        opts = tk.Frame(self.root, bg=BG)
+        opts.pack(fill="x", pady=(12, 0), **pad)
+
+        tk.Label(opts, text="Quality", font=("Segoe UI", 10, "bold"),
+                 bg=BG, fg=FG).pack(side="left")
+        quality = ttk.Combobox(
+            opts, textvariable=self.quality_var, values=list(QUALITIES),
+            state="readonly", width=16, font=("Segoe UI", 9),
+        )
+        quality.pack(side="left", padx=(8, 24), ipady=2)
+
+        tk.Label(opts, text="Cookies from", font=("Segoe UI", 10, "bold"),
+                 bg=BG, fg=FG).pack(side="left")
+        ttk.Combobox(
+            opts, textvariable=self.browser_var, values=BROWSERS,
+            state="readonly", width=10, font=("Segoe UI", 9),
+        ).pack(side="left", padx=(8, 0), ipady=2)
+
+        # Seek-fix checkbox sits on its own row so the options stay readable.
+        fix_row = tk.Frame(self.root, bg=BG)
+        fix_row.pack(fill="x", pady=(10, 0), **pad)
+        self.seekfix_box = tk.Checkbutton(
+            fix_row, text="Smooth seeking  (re-encode in place: removes the blur when skipping)",
+            variable=self.seekfix_var, font=("Segoe UI", 9), bg=BG, fg=FG,
+            activebackground=BG, activeforeground=FG, selectcolor="#313244",
+            anchor="w", cursor="hand2",
+        )
+        self.seekfix_box.pack(side="left")
+        if "ffmpeg" not in self.tools:
+            self.seekfix_box.config(state="disabled", fg=MUTED)
+
+        for var in (self.seekfix_var, self.quality_var, self.browser_var, self.dir_var):
+            var.trace_add("write", lambda *_: self._save_settings())
+
+        # Buttons
+        btns = tk.Frame(self.root, bg=BG)
+        btns.pack(fill="x", pady=(16, 8), **pad)
+        self.download_btn = tk.Button(
+            btns, text="Download", command=self.start_download,
+            font=("Segoe UI", 11, "bold"), bg=ACCENT, fg="#11111b",
+            activebackground="#b4befe", relief="flat", cursor="hand2", width=14,
+        )
+        self.download_btn.pack(side="left", ipady=5)
+        self.cancel_btn = tk.Button(
+            btns, text="Cancel", command=self.cancel_download,
+            font=("Segoe UI", 11), bg="#45475a", fg=FG,
+            activebackground="#585b70", relief="flat", cursor="hand2",
+            width=10, state="disabled",
+        )
+        self.cancel_btn.pack(side="left", padx=(8, 0), ipady=5)
+        self.fix_btn = tk.Button(
+            btns, text="Fix a file...", command=self.start_seekfix_file,
+            font=("Segoe UI", 10), bg="#45475a", fg=FG,
+            activebackground="#585b70", relief="flat", cursor="hand2", width=12,
+        )
+        self.fix_btn.pack(side="left", padx=(8, 0), ipady=5)
+        if "ffmpeg" not in self.tools:
+            self.fix_btn.config(state="disabled")
+
+        # Progress
+        prog = tk.Frame(self.root, bg=BG)
+        prog.pack(fill="x", **pad)
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "TProgressbar", troughcolor="#313244", background=ACCENT,
+            borderwidth=0, thickness=14,
+        )
+        self.progress = ttk.Progressbar(
+            prog, style="TProgressbar", maximum=100, mode="determinate",
+        )
+        self.progress.pack(fill="x")
+        tk.Label(
+            prog, textvariable=self.status_var, font=("Segoe UI", 9),
+            bg=BG, fg=MUTED, anchor="w",
+        ).pack(fill="x", pady=(4, 0))
+
+        # Log
+        self.log = ScrolledText(
+            self.root, height=9, font=("Consolas", 9), bg="#181825", fg="#bac2de",
+            insertbackground=FG, relief="flat", wrap="word", state="disabled",
+        )
+        self.log.pack(fill="both", expand=True, pady=(8, 16), **pad)
+
+        self.url_entry.bind("<Return>", lambda _e: self.start_download())
+
+        if "ffmpeg" in self.tools:
+            self._log("ffmpeg: found - high quality (1080p+) downloads enabled.")
+        else:
+            self._log("note: ffmpeg not found - only single-file formats are used (usually 720p max).")
+
+        if "deno" in self.tools:
+            self._log("deno: found - YouTube extraction fully supported.")
+        else:
+            self._log("note: deno not found - YouTube may offer fewer formats.")
+
+        self._log(f"yt-dlp {yt_dlp.version.__version__}")
+
+    # ------------------------------------------------------------- actions
+    def paste_link(self) -> None:
+        try:
+            text = self.root.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if text:
+            self.url_var.set(text)
+            self.url_entry.icursor("end")
+
+    def choose_folder(self) -> None:
+        chosen = filedialog.askdirectory(initialdir=self.dir_var.get() or self.last_dir)
+        if chosen:
+            self.dir_var.set(os.path.normpath(chosen))
+            self.last_dir = self.dir_var.get()
+
+    def open_folder(self) -> None:
+        path = self.dir_var.get()
+        if os.path.isdir(path):
+            os.startfile(path)
+        else:
+            messagebox.showinfo("Folder not found", "That folder does not exist yet.")
+
+    def cancel_download(self) -> None:
+        self.cancel_flag.set()
+        proc = self.current_proc
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.status_var.set("Cancelling...")
+
+    # ------------------------------------------------------ seek optimisation
+    def _ffmpeg_tools(self):
+        folder = self.tools.get("ffmpeg")
+        if folder:
+            ff = os.path.join(folder, "ffmpeg.exe")
+            fp = os.path.join(folder, "ffprobe.exe")
+            if os.path.isfile(ff):
+                return ff, (fp if os.path.isfile(fp) else None)
+        return shutil.which("ffmpeg"), shutil.which("ffprobe")
+
+    @staticmethod
+    def _duration_of(path: str, ffprobe) -> float | None:
+        if not ffprobe:
+            return None
+        try:
+            out = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", path],
+                capture_output=True, text=True, timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return float(out.stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def _seekfix(self, src: str, replace: bool = False) -> str | None:
+        """Re-encode with dense, properly funded keyframes so seeking is sharp.
+
+        Sites encode with ~11s GOPs at a low bitrate, so the keyframe your player
+        jumps to after a seek is heavily compressed and looks soft for a moment.
+        Keyframes every 2s at CRF 18 removes that.
+
+        replace=True swaps the result over the original file (used after a
+        download); otherwise a separate "... (seekfix).mp4" copy is created.
+        """
+        q = self.queue
+        ffmpeg, ffprobe = self._ffmpeg_tools()
+        if not ffmpeg:
+            q.put(("error", "ffmpeg was not found, so files can't be optimised."))
+            return None
+
+        stem, ext = os.path.splitext(src)
+        if replace:
+            dst = src
+            ext = ext or ".mp4"
+            target = f"{stem}.seekfix.tmp{ext}"
+            n = 2
+            while os.path.exists(target):
+                target = f"{stem}.seekfix{n}.tmp{ext}"
+                n += 1
+        else:
+            dst = f"{stem} (seekfix).mp4"
+            n = 2
+            while os.path.exists(dst):
+                dst = f"{stem} (seekfix {n}).mp4"
+                n += 1
+            target = dst
+
+        duration = self._duration_of(src, ffprobe)
+        base = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+            "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-force_key_frames", "expr:gte(t,n_forced*2)",
+            "-x264-params", "scenecut=0",
+            "-pix_fmt", "yuv420p",
+        ]
+        if target.lower().endswith((".mp4", ".m4v", ".mov")):
+            base += ["-movflags", "+faststart"]
+        base += ["-progress", "pipe:1", "-nostats"]
+
+        def attempt(audio_args):
+            proc = subprocess.Popen(
+                base + audio_args + [target],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.current_proc = proc
+            try:
+                for line in proc.stdout:
+                    if self.cancel_flag.is_set():
+                        proc.kill()
+                        break
+                    line = line.strip()
+                    if line.startswith("out_time_us=") and duration:
+                        try:
+                            secs = int(line.split("=", 1)[1]) / 1_000_000
+                        except ValueError:
+                            continue
+                        pct = max(0.0, min(99.9, secs / duration * 100))
+                        q.put(("progress", pct))
+                        q.put(("status", f"Optimizing for smooth seeking... {pct:4.1f}%"))
+                proc.wait()
+            finally:
+                self.current_proc = None
+            return proc.returncode
+
+        rc = attempt(["-c:a", "copy"])
+        if rc != 0 and not self.cancel_flag.is_set():
+            q.put(("log", "audio copy failed - re-encoding audio instead"))
+            rc = attempt(["-c:a", "aac", "-b:a", "192k"])
+
+        ok = (
+            not self.cancel_flag.is_set()
+            and rc == 0
+            and os.path.exists(target)
+            and os.path.getsize(target) > 0
+        )
+        if not ok:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            return None
+
+        if replace:
+            try:
+                os.replace(target, dst)
+            except OSError as exc:
+                q.put(("log", f"could not replace the original file: {exc}"))
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+                return None
+        return dst
+
+    def start_seekfix_file(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        path = filedialog.askopenfilename(
+            title="Choose a video to fix",
+            initialdir=self.dir_var.get() or self.last_dir,
+            filetypes=[("Video files", "*.mp4 *.mkv *.webm *.mov *.avi *.ts"),
+                       ("All files", "*.*")],
+        )
+        if not path:
+            return
+
+        self.cancel_flag.clear()
+        self._clear_log()
+        self._log(f"fixing: {path}")
+        self.progress.config(mode="determinate")
+        self.progress["value"] = 0
+        self.status_var.set("Analyzing video...")
+        self._set_busy(True)
+        self.worker = threading.Thread(
+            target=self._seekfix_job, args=(path,), daemon=True
+        )
+        self.worker.start()
+
+    def _seekfix_job(self, path: str) -> None:
+        out = self._seekfix(path)
+        if out:
+            self.queue.put(("progress", 100))
+            self.queue.put(("done", out))
+        elif self.cancel_flag.is_set():
+            self.queue.put(("cancelled", "Cancelled."))
+        else:
+            self.queue.put(("error", "Couldn't optimise that file."))
+
+    def _set_busy(self, busy: bool) -> None:
+        can_fix = "ffmpeg" in self.tools
+        self.download_btn.config(state="disabled" if busy else "normal")
+        self.fix_btn.config(state="normal" if (not busy and can_fix) else "disabled")
+        self.cancel_btn.config(state="normal" if busy else "disabled")
+
+    def _save_settings(self) -> None:
+        save_settings({
+            "seekfix": bool(self.seekfix_var.get()),
+            "quality": self.quality_var.get(),
+            "browser": self.browser_var.get(),
+            "dir": self.dir_var.get(),
+        })
+
+    def start_download(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+
+        url = self.url_var.get().strip()
+        if not url:
+            messagebox.showwarning("No link", "Paste a video link first.")
+            return
+        if not url.lower().startswith(("http://", "https://")):
+            messagebox.showwarning("Invalid link", "The link must start with http:// or https://")
+            return
+
+        outdir = self.dir_var.get()
+        try:
+            os.makedirs(outdir, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Bad folder", f"Can't use that folder:\n{exc}")
+            return
+
+        self.cancel_flag.clear()
+        self.progress["value"] = 0
+        self.status_var.set("Fetching video info...")
+        self._set_busy(True)
+        self._clear_log()
+        self._log(f"link: {url}")
+        self._log(f"save to: {outdir}")
+        self._log("smooth seeking: " + ("on" if self.seekfix_var.get() else "off"))
+        self._save_settings()
+
+        self.worker = threading.Thread(
+            target=self._download, args=(url, outdir), daemon=True
+        )
+        self.worker.start()
+
+    # ------------------------------------------------------------ worker
+    def _download(self, url: str, outdir: str) -> None:
+        q = self.queue
+        candidates = build_format_candidates(self.quality_var.get())
+
+        def hook(data):
+            if self.cancel_flag.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
+            if data.get("status") != "downloading":
+                return
+            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+            got = data.get("downloaded_bytes") or 0
+            if not total:
+                q.put(("progress", None))
+                q.put(("status", f"{human_bytes(got)} downloaded"))
+                return
+            pct = got / total * 100
+            q.put(("progress", pct))
+            q.put((
+                "status",
+                f"{pct:5.1f}%   {human_bytes(got)} / {human_bytes(total)}"
+                f"   {human_speed(data.get('speed'))}   ETA {human_eta(data.get('eta'))}",
+            ))
+
+        def make_opts(fmt: str) -> dict:
+            opts = {
+                "outtmpl": {"default": os.path.join(outdir, "%(title).150B [%(id)s].%(ext)s")},
+                "format": fmt,
+                "noplaylist": True,
+                "windowsfilenames": True,
+                "restrictfilenames": False,
+                "progress_hooks": [hook],
+                "logger": QueueLogger(q),
+                "quiet": True,
+                "no_warnings": False,
+                "retries": 5,
+                "fragment_retries": 5,
+                "concurrent_fragment_downloads": 4,
+                "overwrites": False,
+                "merge_output_format": "mp4",
+            }
+            if "ffmpeg" in self.tools:
+                opts["ffmpeg_location"] = self.tools["ffmpeg"]
+            browser = self.browser_var.get()
+            if browser and browser != "None":
+                opts["cookiesfrombrowser"] = (browser,)
+            return opts
+
+        try:
+            info = None
+            for fmt in candidates:
+                if self.cancel_flag.is_set():
+                    raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
+                q.put(("log", f"format: {fmt}"))
+                try:
+                    with yt_dlp.YoutubeDL(make_opts(fmt)) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    break
+                except yt_dlp.utils.DownloadError as exc:
+                    if "Requested format is not available" in str(exc):
+                        q.put(("log", "that quality isn't offered for this link - trying the next option..."))
+                        continue
+                    raise
+
+            if info is None:
+                q.put(("error", "No downloadable format was found for this link."))
+                return
+
+            title = (info or {}).get("title") or "video"
+            final = ((info.get("requested_downloads") or [{}])[0]).get("filepath")
+
+            if self.seekfix_var.get() and final and os.path.exists(final):
+                q.put(("status", "Optimizing for smooth seeking..."))
+                q.put(("progress", 0))
+                fixed = self._seekfix(final, replace=True)
+                if fixed:
+                    q.put(("log", "optimised in place - seeking is now sharp"))
+                    final = fixed
+                elif self.cancel_flag.is_set():
+                    raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
+                else:
+                    q.put(("log", "seek optimisation failed - kept the original file"))
+            elif self.seekfix_var.get():
+                q.put(("log", "note: couldn't locate the downloaded file to optimise it"))
+
+            q.put(("progress", 100))
+            q.put(("done", final or title))
+        except yt_dlp.utils.DownloadCancelled:
+            q.put(("cancelled", "Download cancelled."))
+        except yt_dlp.utils.DownloadError as exc:
+            msg = str(exc).replace("ERROR: ", "").strip()
+            q.put(("error", msg))
+        except Exception as exc:  # noqa: BLE001 - surface anything unexpected
+            q.put(("error", f"{type(exc).__name__}: {exc}"))
+
+    # ---------------------------------------------------------- UI plumbing
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "log":
+                    self._log(payload)
+                elif kind == "status":
+                    self.status_var.set(payload)
+                elif kind == "progress":
+                    if payload is None:
+                        self.progress.config(mode="indeterminate")
+                        self.progress.start(15)
+                    else:
+                        self.progress.stop()
+                        self.progress.config(mode="determinate")
+                        self.progress["value"] = payload
+                elif kind == "done":
+                    self.progress.stop()
+                    self.progress.config(mode="determinate")
+                    self.progress["value"] = 100
+                    self.status_var.set("Done.")
+                    self._log(f"saved: {payload}")
+                    self._finish(ok=True)
+                elif kind == "cancelled":
+                    self.progress.stop()
+                    self.status_var.set(payload)
+                    self._log(payload)
+                    self._finish(ok=False)
+                elif kind == "error":
+                    self.progress.stop()
+                    self.progress["value"] = 0
+                    self.status_var.set("Failed - see the log below.")
+                    self._log(f"failed: {payload}")
+                    self._finish(ok=False)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_queue)
+
+    def _finish(self, ok: bool) -> None:
+        self._set_busy(False)
+        self.cancel_flag.clear()
+
+    def _log(self, text: str) -> None:
+        self.log.config(state="normal")
+        self.log.insert("end", text.rstrip() + "\n")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
+    def _clear_log(self) -> None:
+        self.log.config(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.config(state="disabled")
+
+
+def main() -> None:
+    root = tk.Tk()
+    DownloaderApp(root)
+    root.mainloop()
+
+
+def _selftest(report_path: str) -> None:
+    """Hidden diagnostic: build the UI headlessly and download one tiny video."""
+    import tempfile
+
+    url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"  # 19s public test clip
+    outdir = os.path.join(tempfile.gettempdir(), "vd_selftest")
+    os.makedirs(outdir, exist_ok=True)
+    for name in os.listdir(outdir):
+        try:
+            os.remove(os.path.join(outdir, name))
+        except OSError:
+            pass
+
+    root = tk.Tk()
+    root.withdraw()
+    gui = DownloaderApp(root)
+    gui.quality_var.set("360p")
+    gui.seekfix_var.set(True)
+    result = "unknown"
+    try:
+        gui._download(url, outdir)
+        while not gui.queue.empty():
+            kind, payload = gui.queue.get_nowait()
+            if kind in ("done", "error", "cancelled"):
+                result = f"{kind}: {payload}"
+    except Exception as exc:  # noqa: BLE001
+        result = f"exception: {type(exc).__name__}: {exc}"
+    finally:
+        files = []
+        try:
+            files = [(n, os.path.getsize(os.path.join(outdir, n))) for n in os.listdir(outdir)]
+        except OSError:
+            pass
+        tmp_left = [n for n, _ in files if ".tmp." in n]
+        with open(report_path, "w", encoding="utf-8") as fh:
+            fh.write(f"result={result}\n")
+            fh.write(f"tools={gui.tools}\n")
+            fh.write(f"files={files}\n")
+            fh.write(f"leftover_tmp={tmp_left}\n")
+        root.destroy()
+
+
+def _probe(url: str, report_path: str) -> None:
+    """Hidden diagnostic: resolve formats without downloading anything."""
+    lines = []
+    try:
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
+                "logger": QueueLogger(queue.Queue())}
+        tools = bootstrap_tools()
+        if "ffmpeg" in tools:
+            opts["ffmpeg_location"] = tools["ffmpeg"]
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        formats = info.get("formats") or []
+        lines.append(f"result=ok title={info.get('title')!r}")
+        lines.append(f"formats={len(formats)}")
+        lines.append("heights=" + ",".join(
+            sorted({str(f.get("height")) for f in formats if f.get("height")})
+        ))
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"result=error {type(exc).__name__}: {exc}")
+    with open(report_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        idx = sys.argv.index("--selftest")
+        report = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else "selftest.txt"
+        _selftest(report)
+    elif "--probe" in sys.argv:
+        idx = sys.argv.index("--probe")
+        target = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else ""
+        report = sys.argv[idx + 2] if len(sys.argv) > idx + 2 else "probe.txt"
+        _probe(target, report)
+    else:
+        main()
