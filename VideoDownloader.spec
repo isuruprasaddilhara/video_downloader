@@ -1,7 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
+icon_ico = os.path.join(SPECPATH, 'icon.ico')
+icon_png = os.path.join(SPECPATH, 'icon.png')
+
+# Bundled so the window can set its own icon at runtime (see asset_path()).
+datas = [(icon_ico, '.'), (icon_png, '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('yt_dlp')
@@ -34,6 +40,7 @@ exe = EXE(
     a.datas,
     [],
     name='VideoDownloader',
+    icon=icon_ico,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

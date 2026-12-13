@@ -3,7 +3,10 @@ Video Downloader - paste a link, pick a folder, download.
 
 Built on yt-dlp, so it also works with many other sites yt-dlp supports.
 Packaged with:
-  py -m PyInstaller --noconfirm --onefile --windowed --name VideoDownloader --collect-all yt_dlp app.py
+  py -m PyInstaller --noconfirm --onefile --windowed --name VideoDownloader
+      --icon icon.ico --add-data "icon.ico;." --add-data "icon.png;."
+      --collect-all yt_dlp app.py
+(The icon assets are drawn by make_icon.py; re-run it to change the design.)
 """
 
 import glob
@@ -75,6 +78,50 @@ def human_eta(seconds):
 def config_path() -> str:
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     return os.path.join(base, "VideoDownloader", "settings.json")
+
+
+def asset_path(name: str) -> str:
+    """Locate a bundled file, both from source and inside the onefile exe."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+_ICON_IMAGE = None  # keep a reference: a collected PhotoImage takes the icon with it
+
+
+def apply_window_icon(root: tk.Misc) -> None:
+    """Swap Tk's default feather for the app icon (title bar and taskbar)."""
+    global _ICON_IMAGE
+
+    if os.name == "nt":
+        try:
+            ico = asset_path("icon.ico")
+            if os.path.isfile(ico):
+                # `default` also applies to toplevels created later (the Deno dialog).
+                root.iconbitmap(default=ico)
+                return
+        except tk.TclError:
+            pass
+
+    try:
+        png = asset_path("icon.png")
+        if os.path.isfile(png):
+            _ICON_IMAGE = tk.PhotoImage(file=png)
+            root.iconphoto(True, _ICON_IMAGE)
+    except tk.TclError:
+        pass
+
+
+def use_own_taskbar_group(app_id: str = "VideoDownloader") -> None:
+    """Keep Windows from grouping the source-run app under python.exe."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except (AttributeError, OSError):
+        pass
 
 
 def load_settings() -> dict:
@@ -635,6 +682,7 @@ class DownloaderApp:
         root.geometry("680x560")
         root.minsize(600, 520)
         root.configure(bg=BG)
+        apply_window_icon(root)
 
         self.queue: queue.Queue = queue.Queue()
         self.cancel_flag = threading.Event()
@@ -1293,6 +1341,7 @@ class DownloaderApp:
 
 
 def main() -> None:
+    use_own_taskbar_group()
     root = tk.Tk()
     DownloaderApp(root)
     root.mainloop()
@@ -1311,6 +1360,7 @@ def _selftest(report_path: str) -> None:
         except OSError:
             pass
 
+    use_own_taskbar_group()
     root = tk.Tk()
     root.withdraw()
     gui = DownloaderApp(root)
