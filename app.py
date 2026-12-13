@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import webbrowser
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -38,13 +39,9 @@ ACCENT = "#89b4fa"
 DANGER = "#f38ba8"
 OK = "#a6e3a1"
 
-DENO_HINT = (
-    "YouTube now needs the Deno JavaScript runtime to extract videos.\n\n"
-    "Install it once, then restart Video Downloader:\n\n"
-    "    winget install DenoLand.Deno\n\n"
-    "If winget is unavailable, install Deno from https://deno.land\n"
-    "No other settings need to change."
-)
+# Install paths must not overlap: the startup job and the setup window can
+# both try to fetch Deno, and they share one zip file on disk.
+INSTALL_LOCK = threading.Lock()
 
 DENO_ZIP_URLS = {
     "x86_64": "https://github.com/denoland/deno/releases/latest/download/"
@@ -138,23 +135,43 @@ def bootstrap_tools() -> dict:
                 break
 
     # deno: yt-dlp needs a JS runtime for YouTube, enabled from PATH.
+    deno = find_deno()
+    if deno:
+        found["deno"] = deno
+
+    return found
+
+
+def find_deno() -> str | None:
+    """Locate Deno: app-managed copy, PATH, winget packages, then ~/.deno."""
     managed = managed_tools_dir()
     managed_exe = os.path.join(managed, "deno.exe")
     if os.path.isfile(managed_exe):
         _add_to_path(managed)
-        found["deno"] = managed_exe
-    elif shutil.which("deno"):
-        found["deno"] = shutil.which("deno")
-    else:
-        for exe in _winget_paths(os.path.join("Packages", "DenoLand.Deno*", "deno.exe")) + [
-            os.path.join(os.environ.get("USERPROFILE", ""), ".deno", "bin", "deno.exe"),
-        ]:
-            if os.path.isfile(exe):
-                _add_to_path(os.path.dirname(exe))
-                found["deno"] = exe
-                break
+        return managed_exe
 
-    return found
+    which = shutil.which("deno")
+    if which:
+        return which
+
+    for exe in _winget_paths(os.path.join("Packages", "DenoLand.Deno*", "deno.exe")) + [
+        os.path.join(os.environ.get("USERPROFILE", ""), ".deno", "bin", "deno.exe"),
+    ]:
+        if os.path.isfile(exe):
+            _add_to_path(os.path.dirname(exe))
+            return exe
+    return None
+
+
+def winget_exe() -> str | None:
+    """Find winget even when the WindowsApps shim is not on PATH yet."""
+    found = shutil.which("winget")
+    if found:
+        return found
+    candidate = os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps", "winget.exe"
+    )
+    return candidate if os.path.isfile(candidate) else None
 
 
 def managed_tools_dir() -> str:
@@ -308,6 +325,309 @@ class QueueLogger:
         self.q.put(("log", f"error: {msg}"))
 
 
+class DenoSetupDialog(tk.Toplevel):
+    """Everything left to try when the automatic Deno install fails.
+
+    The window starts the automation itself: winget first, then a fresh
+    download of the official zip. If both fail, the manual steps are listed
+    here and "Check again" picks up a manual install straight away.
+    """
+
+    def __init__(self, app: "DownloaderApp", reason: str = "") -> None:
+        super().__init__(app.root)
+        self.app = app
+        self.q: queue.Queue = queue.Queue()
+        self.busy = False
+        self._alive = True
+
+        self.title("Deno setup - Video Downloader")
+        self.configure(bg=BG)
+        self.geometry("680x660")
+        self.minsize(620, 580)
+        self.transient(app.root)
+
+        pad = {"padx": 16}
+
+        self._label(
+            self, "Deno is required for YouTube videos", 15, "bold", FG
+        ).pack(anchor="w", pady=(16, 2), **pad)
+        self._label(
+            self,
+            "The one-time automatic install did not finish. Everything below happens "
+            "inside this window - start with the automatic fix.",
+            9, None, MUTED, wraplength=620,
+        ).pack(anchor="w", pady=(0, 6), **pad)
+        if reason:
+            self._label(self, f"Last error: {reason}", 9, None, DANGER,
+                        wraplength=620).pack(anchor="w", **pad)
+
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(fill="x", pady=(12, 2), **pad)
+        self.auto_btn = self._button(
+            btns, "Fix it automatically", self.auto_install, ACCENT, "#11111b", bold=True
+        )
+        self.auto_btn.pack(side="left", ipady=5)
+        self.check_btn = self._button(btns, "Check again", self.check_again)
+        self.check_btn.pack(side="left", padx=(8, 0), ipady=5)
+        self._button(btns, "Close", self.destroy, width=8).pack(side="right", ipady=5)
+
+        self.status = tk.StringVar(value="Starting the automatic fix...")
+        tk.Label(self, textvariable=self.status, font=("Segoe UI", 9), bg=BG,
+                 fg=MUTED, anchor="w").pack(fill="x", pady=(6, 4), **pad)
+
+        self.out = ScrolledText(
+            self, height=9, font=("Consolas", 9), bg="#181825", fg="#bac2de",
+            insertbackground=FG, relief="flat", wrap="word", state="disabled",
+        )
+        self.out.pack(fill="both", expand=True, **pad)
+
+        manual = tk.LabelFrame(
+            self, text=" Manual options - only needed if the automatic fix fails ",
+            font=("Segoe UI", 9, "bold"), bg=BG, fg=FG, bd=0, relief="flat",
+            highlightthickness=1, highlightbackground="#45475a",
+        )
+        manual.pack(fill="x", pady=(12, 16), **pad)
+
+        row = tk.Frame(manual, bg=BG)
+        row.pack(fill="x", padx=12, pady=(10, 4))
+        self._label(row, "1.  Run this in a terminal:  winget install DenoLand.Deno", 9,
+                    None, FG).pack(side="left")
+        self._button(
+            row, "Copy", lambda: self._copy("winget install DenoLand.Deno", "Command")
+        ).pack(side="left", padx=(8, 0))
+
+        self._label(
+            manual,
+            "2.  Or download the zip from https://deno.land, extract deno.exe from it, "
+            f"and put it here:  {managed_tools_dir()}",
+            9, None, FG, wraplength=600,
+        ).pack(anchor="w", padx=12, pady=(6, 4))
+
+        row2 = tk.Frame(manual, bg=BG)
+        row2.pack(fill="x", padx=12, pady=(0, 4))
+        self._button(row2, "Open deno.land",
+                     lambda: self._open_url("https://deno.land")).pack(side="left")
+        self._button(row2, "Download zip", self._download_zip).pack(
+            side="left", padx=(6, 0))
+        self._button(row2, "Open folder", self._open_folder).pack(
+            side="left", padx=(6, 0))
+        self._button(row2, "Copy folder path",
+                     lambda: self._copy(managed_tools_dir(), "Folder path")).pack(
+            side="left", padx=(6, 0))
+
+        self._label(
+            manual, '3.  Then press "Check again" - no restart is needed.',
+            9, None, MUTED,
+        ).pack(anchor="w", padx=12, pady=(2, 10))
+
+        self.after(150, self.auto_install)
+        self.after(120, self._poll)
+
+    # ------------------------------------------------------------- widgets
+    @staticmethod
+    def _label(parent, text, size=9, weight=None, color=FG, wraplength=0):
+        font = ("Segoe UI", size, weight) if weight else ("Segoe UI", size)
+        return tk.Label(
+            parent, text=text, font=font, bg=BG, fg=color, anchor="w",
+            justify="left", wraplength=wraplength,
+        )
+
+    @staticmethod
+    def _button(parent, text, command, bg="#45475a", fg=FG, width=None, bold=False):
+        btn = tk.Button(
+            parent, text=text, command=command,
+            font=("Segoe UI", 9, "bold" if bold else "normal"), bg=bg, fg=fg,
+            activebackground="#585b70", activeforeground=fg, relief="flat",
+            cursor="hand2",
+        )
+        if width:
+            btn.config(width=width)
+        return btn
+
+    # ------------------------------------------------------------ plumbing
+    def note(self, text: str) -> None:
+        self._log(text)
+
+    def _log(self, text: str) -> None:
+        self.out.config(state="normal")
+        self.out.insert("end", text.rstrip() + "\n")
+        self.out.see("end")
+        self.out.config(state="disabled")
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        self.auto_btn.config(state=state)
+        self.check_btn.config(state=state)
+
+    def _poll(self) -> None:
+        if not self._alive:
+            return
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    self._log(payload)
+                elif kind == "status":
+                    self.status.set(payload)
+                elif kind == "done":
+                    self._installed(payload)
+                elif kind == "fail":
+                    self._failed(payload)
+        except queue.Empty:
+            pass
+        try:
+            self.after(120, self._poll)
+        except tk.TclError:
+            pass
+
+    def destroy(self) -> None:
+        self._alive = False
+        if self.app.deno_dialog is self:
+            self.app.deno_dialog = None
+        super().destroy()
+
+    # ---------------------------------------------------------- automation
+    def auto_install(self) -> None:
+        if self.busy:
+            return
+        self._set_busy(True)
+        self.status.set("Installing Deno automatically (winget, then direct download)...")
+        threading.Thread(target=self._auto_job, daemon=True).start()
+
+    def _auto_job(self) -> None:
+        q = self.q
+
+        exe = winget_exe()
+        if exe:
+            q.put(("log", "trying winget: winget install DenoLand.Deno"))
+            if not self._winget_install(exe):
+                q.put(("log", "winget did not work - falling back to the direct download"))
+        else:
+            q.put(("log", "winget is not available here - using the direct download instead"))
+
+        path = find_deno()
+        version = ""
+        if not path:
+            q.put(("log", "downloading the official Deno zip again ..."))
+            with INSTALL_LOCK:
+                result = install_deno(lambda msg: q.put(("log", msg)))
+            if result:
+                path, version = result
+            else:
+                path = find_deno()
+
+        if path:
+            q.put(("done", {"exe": path, "version": version or self._version_of(path)}))
+        else:
+            q.put(("fail", "Neither winget nor the direct download worked."))
+
+    def _winget_install(self, exe: str) -> bool:
+        q = self.q
+        cmd = [
+            exe, "install", "--id", "DenoLand.Deno", "-e", "--source", "winget",
+            "--accept-package-agreements", "--accept-source-agreements",
+            "--disable-interactivity", "--silent",
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except OSError as exc:
+            q.put(("log", f"winget could not start: {exc}"))
+            return False
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if line:
+                    q.put(("log", f"winget: {line}"))
+            proc.wait(timeout=900)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            q.put(("log", "winget timed out after 15 minutes"))
+            return False
+        except OSError as exc:
+            q.put(("log", f"winget stopped: {exc}"))
+            return False
+        if proc.returncode != 0:
+            q.put(("log", f"winget exited with code {proc.returncode}"))
+        return proc.returncode == 0
+
+    @staticmethod
+    def _version_of(exe: str) -> str:
+        try:
+            out = subprocess.run(
+                [exe, "--version"], capture_output=True, text=True, timeout=60,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            lines = [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()]
+            return lines[0] if lines else "deno (version unknown)"
+        except (OSError, subprocess.SubprocessError):
+            return "deno (version unknown)"
+
+    # ------------------------------------------------------------- results
+    def _installed(self, payload: dict) -> None:
+        self._set_busy(False)
+        self.app.deno_ready(payload["exe"], payload.get("version") or "deno")
+        self.status.set("Deno is ready - YouTube downloads will work now.")
+        self.auto_btn.config(state="disabled", text="Installed")
+        self._log("deno: ready - you can close this window.")
+
+    def _failed(self, msg: str) -> None:
+        self._set_busy(False)
+        self.status.set("Automatic fix failed - use one of the manual options below.")
+        self._log(msg)
+        self._log(
+            "hint: the manual route always works - press 'Copy folder path', put deno.exe "
+            "in that folder, then press 'Check again'."
+        )
+
+    def check_again(self) -> None:
+        if self.busy:
+            return
+        exe = find_deno()
+        if exe:
+            self._installed({"exe": exe, "version": self._version_of(exe)})
+        else:
+            self.status.set("Deno is still not found - try the automatic fix or step 1/2.")
+            self._log("check: deno is still not installed.")
+
+    # ------------------------------------------------------------ utilities
+    def _copy(self, text: str, what: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.status.set(f"{what} copied to the clipboard.")
+
+    def _open_url(self, url: str) -> None:
+        self._log(f"link: {url}")
+        try:
+            webbrowser.open(url)
+        except OSError as exc:
+            self.status.set(f"Could not open the browser ({exc}) - use the link above.")
+
+    def _download_zip(self) -> None:
+        url = deno_download_url()
+        if not url:
+            self.status.set("Unknown CPU type - download from https://deno.land instead.")
+            return
+        self._open_url(url)
+        self._log(f"after downloading: extract deno.exe into {managed_tools_dir()}")
+
+    def _open_folder(self) -> None:
+        folder = managed_tools_dir()
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            self.status.set(f"Could not create {folder}: {exc}")
+            return
+        try:
+            os.startfile(folder)
+        except OSError as exc:
+            self.status.set(f"Could not open the folder: {exc}")
+
+
 class DownloaderApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -334,6 +654,7 @@ class DownloaderApp:
         self.current_proc = None
         self.js_warning_seen = False
         self.deno_hint = False
+        self.deno_dialog = None
 
         self._build_ui()
         self.root.after(100, self._poll_queue)
@@ -717,7 +1038,14 @@ class DownloaderApp:
         threading.Thread(target=self._deno_install_job, daemon=True).start()
 
     def _deno_install_job(self) -> None:
-        result = install_deno(lambda msg: self.queue.put(("log", msg)))
+        notes: list[str] = []
+
+        def log(msg: str) -> None:
+            notes.append(msg)
+            self.queue.put(("log", msg))
+
+        with INSTALL_LOCK:
+            result = install_deno(log)
         if result:
             self.tools["deno"] = result[0]
             self.queue.put((
@@ -726,11 +1054,35 @@ class DownloaderApp:
             ))
             self.queue.put(("log", "deno: no restart needed - this session will use it."))
         else:
+            reason = notes[-1] if notes else "the automatic install did not finish"
             self.queue.put((
                 "log",
-                "deno: automatic install did not work - downloads from YouTube will "
-                "keep failing until it is installed manually.",
+                "deno: automatic install did not work - opening the setup window...",
             ))
+            self.queue.put(("deno_missing", reason))
+
+    def _show_deno_dialog(self, reason: str = "") -> None:
+        dialog = self.deno_dialog
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.deiconify()
+                    dialog.lift()
+                    dialog.focus_force()
+                    if reason:
+                        dialog.note(f"last error: {reason}")
+                    return
+            except tk.TclError:
+                pass
+            self.deno_dialog = None
+        self.deno_dialog = DenoSetupDialog(self, reason)
+
+    def deno_ready(self, path: str, version: str) -> None:
+        first_time = "deno" not in self.tools
+        self.tools["deno"] = path
+        if first_time:
+            self._log(f"deno: {version}")
+            self._log("deno: no restart needed - this session will use it.")
 
     def start_download(self) -> None:
         if self.worker and self.worker.is_alive():
@@ -908,6 +1260,8 @@ class DownloaderApp:
                     self.status_var.set(payload)
                     self._log(payload)
                     self._finish(ok=False)
+                elif kind == "deno_missing":
+                    self._show_deno_dialog(payload)
                 elif kind == "error":
                     self.progress.stop()
                     self.progress["value"] = 0
@@ -917,7 +1271,7 @@ class DownloaderApp:
                     if self.deno_hint:
                         self.deno_hint = False
                         self.js_warning_seen = False
-                        messagebox.showwarning("YouTube needs Deno", DENO_HINT)
+                        self._show_deno_dialog(payload)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
