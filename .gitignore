@@ -1,3 +1,19 @@
 __pycache__/
 *.py[cod]
 build/
+
+# Desktop app output
+dist/
+
+# Mobile apps (standalone Android APK + Expo client)
+video_downloader_mobile/android/.gradle/
+video_downloader_mobile/android/local.properties
+video_downloader_mobile/android/keystore.properties
+video_downloader_mobile/android/*.jks
+video_downloader_mobile/mobile/node_modules/
+video_downloader_mobile/mobile/.expo/
+video_downloader_mobile/mobile/web-build/
+video_downloader_mobile/mobile/dist/
+
+# Server runtime files
+server/downloads/

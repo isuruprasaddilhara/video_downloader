@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path
+        name="shared_downloads"
+        path="Download/Video Downloader/" />
+    <external-path
+        name="shared_movies"
+        path="Movies/Video Downloader/" />
+    <external-path
+        name="shared_music"
+        path="Music/Video Downloader/" />
+</paths>

@@ -1,0 +1,56 @@
+{
+  "expo": {
+    "name": "Video Downloader",
+    "slug": "video-downloader",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#1e1e2e",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#1e1e2e"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.opencode.videodownloader",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": true
+        },
+        "NSPhotoLibraryAddUsageDescription": "Video Downloader saves downloaded videos to your gallery."
+      }
+    },
+    "android": {
+      "package": "com.opencode.videodownloader",
+      "adaptiveIcon": {
+        "backgroundColor": "#89b4fa",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-sharing",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Allow Video Downloader to access your photos.",
+          "savePhotosPermission": "Allow Video Downloader to save downloaded videos to your gallery.",
+          "isAccessMediaLocationEnabled": false
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ]
+    ]
+  }
+}

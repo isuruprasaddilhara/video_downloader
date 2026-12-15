@@ -348,6 +348,52 @@ def build_format_candidates(quality_label: str) -> list[str]:
     ]
 
 
+def seekfix_cpu_args() -> list[str]:
+    """CPU (libx264) args for the seek-fix re-encode."""
+    return [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-x264-params", "scenecut=0",
+    ]
+
+
+def seekfix_hw_args(ffmpeg: str) -> list[str] | None:
+    """Detect an H.264 hardware encoder and return args for it, or None."""
+    try:
+        probe = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True, text=True, timeout=15,
+        )
+        encoders = probe.stdout if probe.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if "h264_nvenc" in encoders:
+        return [
+            "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+            "-cq", "22", "-b:v", "0", "-forced-idr", "1",
+            "-no-scenecut", "1",
+        ]
+    if "h264_qsv" in encoders:
+        return [
+            "-c:v", "h264_qsv", "-global_quality", "22", "-b:v", "0",
+        ]
+    if "h264_amf" in encoders:
+        return ["-c:v", "h264_amf", "-cq", "22", "-b:v", "0"]
+    if "h264_d3d12va" in encoders:
+        return [
+            "-c:v", "h264_d3d12va", "-global_quality", "22", "-b:v", "0",
+        ]
+    return None
+
+
+def seekfix_video_args(ffmpeg: str | None) -> list[str]:
+    """Fast video args for the seek-fix: hardware encoder if available."""
+    if ffmpeg:
+        args = seekfix_hw_args(ffmpeg)
+        if args:
+            return args
+    return seekfix_cpu_args()
+
+
 class QueueLogger:
     """Routes yt-dlp's log lines into the GUI queue."""
 
@@ -935,7 +981,8 @@ class DownloaderApp:
 
         Sites encode with ~11s GOPs at a low bitrate, so the keyframe your player
         jumps to after a seek is heavily compressed and looks soft for a moment.
-        Keyframes every 2s at CRF 18 removes that.
+        Keyframes every 2s (fast H.264 encoder when available, otherwise a fast
+        libx264 preset) removes that.
 
         replace=True swaps the result over the original file (used after a
         download); otherwise a separate "... (seekfix).mp4" copy is created.
@@ -964,17 +1011,22 @@ class DownloaderApp:
             target = dst
 
         duration = self._duration_of(src, ffprobe)
-        base = [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
-            "-map", "0:v:0", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-force_key_frames", "expr:gte(t,n_forced*2)",
-            "-x264-params", "scenecut=0",
-            "-pix_fmt", "yuv420p",
-        ]
-        if target.lower().endswith((".mp4", ".m4v", ".mov")):
-            base += ["-movflags", "+faststart"]
-        base += ["-progress", "pipe:1", "-nostats"]
+
+        def make_base(video_args):
+            base = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+                "-map", "0:v:0", "-map", "0:a?",
+            ] + list(video_args) + [
+                "-force_key_frames", "expr:gte(t,n_forced*2)",
+                "-pix_fmt", "yuv420p",
+            ]
+            if target.lower().endswith((".mp4", ".m4v", ".mov")):
+                base += ["-movflags", "+faststart"]
+            base += ["-progress", "pipe:1", "-nostats"]
+            return base
+
+        vargs = seekfix_video_args(ffmpeg)
+        base = make_base(vargs)
 
         def attempt(audio_args):
             proc = subprocess.Popen(
@@ -1005,8 +1057,13 @@ class DownloaderApp:
 
         rc = attempt(["-c:a", "copy"])
         if rc != 0 and not self.cancel_flag.is_set():
-            q.put(("log", "audio copy failed - re-encoding audio instead"))
-            rc = attempt(["-c:a", "aac", "-b:a", "192k"])
+            if not os.path.exists(target):
+                q.put(("log", "fast H.264 encoder failed - falling back to CPU libx264"))
+                base = make_base(seekfix_cpu_args())
+                rc = attempt(["-c:a", "copy"])
+            if rc != 0 and not self.cancel_flag.is_set():
+                q.put(("log", "audio copy failed - re-encoding audio instead"))
+                rc = attempt(["-c:a", "aac", "-b:a", "192k"])
 
         ok = (
             not self.cancel_flag.is_set()
